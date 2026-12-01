@@ -61,6 +61,11 @@ _CONFIG_KEY_TIMEOUT_S = "SUBAGENT_TIMEOUT_S"
 _CONFIG_KEY_API_RETRY = "SUBAGENT_API_RETRY_COUNT"
 _CONFIG_KEY_TOOL_RESULT_LIMIT = "SUBAGENT_TOOL_RESULT_CHAR_LIMIT"
 
+# Report generation gets a separate, bounded grace period after investigation
+# expires. No tools may execute during this period, including local handlers.
+_FINAL_REPORT_TIMEOUT_S = 120.0
+_FINAL_REPORT_MAX_ATTEMPTS = 2
+
 _TOOL_DISPLAY_KEYS: dict[str, str] = {
     TOOL_NAME_READ_FILE: "path",
     TOOL_NAME_WRITE_FILE: "path",
@@ -170,6 +175,7 @@ class SubAgent:
         tool_handlers: dict[str, Callable[..., Any]] | None = None,
         stop_mode: str = "plain_text",
         stop_schemas: list[str] | None = None,
+        finalize_on_timeout: bool = False,
     ):
         ac = parent_ctx.agent_configs
 
@@ -212,6 +218,8 @@ class SubAgent:
             raise ValueError(f"Unknown stop_mode: {stop_mode}. Supported: plain_text, schema, any")
         if stop_mode == "schema" and not stop_schemas:
             raise ValueError("stop_mode='schema' requires stop_schemas to be provided")
+        if finalize_on_timeout and stop_mode == "schema":
+            raise ValueError("finalize_on_timeout requires a plain-text final report")
         """manage input args"""
         self.ctx = clone_context(parent_ctx, agent_id, subagent_type)
         self._parent_session_uuid = parent_ctx.session_uuid
@@ -241,6 +249,13 @@ class SubAgent:
         self.stop_mode = stop_mode
         self.stop_schemas = stop_schemas or []
         self.start_time: float = 0.0
+        self.finalize_on_timeout = finalize_on_timeout
+        self._analysis_deadline: float | None = None
+        self._finalizing = False
+        self._finalization_deadline: float | None = None
+        self.finalization: dict[str, Any] = {
+            "triggered": False, "attempts": 0, "rejected_tool_calls": 0,
+        }
         self._subagent_tool_schemas = subagent_tools or []
         self._subagent_tool_names = {t["function"]["name"] for t in self._subagent_tool_schemas}
         self._tool_handlers: dict[str, Callable[..., Any]] = tool_handlers or {}
@@ -367,14 +382,22 @@ class SubAgent:
         self.progress.status = AgentStatus.RUNNING
         self.start_time = time.time()
         self.progress.start_time = self.start_time
+        if self.finalize_on_timeout and self.timeout_s is not None:
+            self._analysis_deadline = time.monotonic() + self.timeout_s
 
         try:
             assert self.max_steps is not None
             for step in range(1, self.max_steps + 1):
                 """check if timeout"""
-                if self.timeout_s is not None and time.time() - self.start_time > self.timeout_s:
-                    self.status = AgentStatus.TIMEOUT
-                    self.error = f"Timeout after {self.timeout_s:.0f}s"
+                if self._analysis_time_exhausted() or (
+                    not self.finalize_on_timeout and self.timeout_s is not None
+                    and time.time() - self.start_time > self.timeout_s
+                ):
+                    if self.finalize_on_timeout:
+                        self._finalize_after_timeout()
+                    else:
+                        self.status = AgentStatus.TIMEOUT
+                        self.error = f"Timeout after {self.timeout_s:.0f}s"
                     break
                 """check step budget"""
                 if (self.max_steps - step) <= self.warn_steps:
@@ -402,12 +425,25 @@ class SubAgent:
 
                 response = self.llm_request()
                 if response is None:
+                    if self._analysis_time_exhausted():
+                        self._finalize_after_timeout()
+                        break
                     self.status = AgentStatus.ERROR
                     self.error = (f"LLM request failed after {1 + self._api_retries} attempts. Last error: "
                                   f"{self._last_api_error or UNKNOWN_LABEL}")
                     break
 
                 tool_calls, content, reasoning = self.parse_response(response)
+
+                # A request can consume the remaining investigation budget.
+                # Close every pending tool call with a rejection before asking
+                # for the final report, preserving the chat protocol ordering.
+                if self._analysis_time_exhausted():
+                    if tool_calls:
+                        self.execute_tool_calls(tool_calls)
+                        self.stats["tool_calls_prompts"] += len(tool_calls)
+                    self._finalize_after_timeout()
+                    break
 
                 if tool_calls:
                     self.execute_tool_calls(tool_calls)
@@ -467,6 +503,10 @@ class SubAgent:
                 self.status = AgentStatus.ERROR
                 self.error = "No content, tool calls, or reasoning in response"
                 break
+            # The last permitted step may itself cross the deadline while a
+            # tool runs; do not lose finalization merely because the loop ends.
+            if self.status == AgentStatus.RUNNING and self._analysis_time_exhausted():
+                self._finalize_after_timeout()
         except Exception as e:
             self.status = AgentStatus.ERROR
             self.error = str(e)
@@ -482,6 +522,64 @@ class SubAgent:
             sys_log.error(f"SubAgent {self.agent_id}: {self.error}")
 
         return self.result
+
+    def _analysis_time_exhausted(self) -> bool:
+        return (self.finalize_on_timeout and self._analysis_deadline is not None
+                and time.monotonic() >= self._analysis_deadline)
+
+    def _finalize_after_timeout(self):
+        """Turn an exhausted investigation into a tool-free report request."""
+        self._finalizing = True
+        self._finalization_deadline = time.monotonic() + _FINAL_REPORT_TIMEOUT_S
+        self.finalization["triggered"] = True
+        self.progress.current_tool = ""
+        sys_log.warning("SubAgent %s: analysis timeout; final report only, all tools disabled",
+                        self.agent_id)
+        self.ctx.messages.append({
+            "role": "user",
+            "content": (
+                "The analysis time budget is exhausted. Investigation is now closed. "
+                "Submit the FINAL Markdown report NOW using only evidence already in this conversation. "
+                "All tool calls and further actions are prohibited, including reading files, running "
+                "commands, writing files, and contributing knowledge. Do not propose more investigation "
+                "instead of reporting. Use the requested report sections; state missing evidence as "
+                "unverified, distinguish workflow completion from quality acceptance, and explicitly "
+                "note that analysis stopped at the time limit. Return the report as plain text."
+            ),
+        })
+        for attempt in range(1, _FINAL_REPORT_MAX_ATTEMPTS + 1):
+            if time.monotonic() >= self._finalization_deadline:
+                break
+            self.finalization["attempts"] = attempt
+            response = self.llm_request()
+            if response is None:
+                break
+            tool_calls, content, _ = self.parse_response(response)
+            if tool_calls:
+                # Enforce the prohibition even if a provider ignores tool_choice.
+                self.execute_tool_calls(tool_calls)
+                self.stats["tool_calls_prompts"] += len(tool_calls)
+            elif content and response.choices[0].finish_reason == "stop":
+                self.result = (
+                    "> Analysis reached its time limit. This report was finalized from existing "
+                    "evidence with all further tool actions disabled.\n\n" + content
+                )
+                self.status = AgentStatus.DONE
+                self.progress.status = AgentStatus.DONE
+                self.error = None
+                return
+            self.ctx.messages.append({
+                "role": "user",
+                "content": (
+                    "Only a complete, concise final report is accepted. No tools, plans, or further "
+                    "analysis actions are allowed. Submit the report now using existing evidence."
+                ),
+            })
+        # Do not publish tool requests, private reasoning, or a truncated response
+        # as a successful interpretation if the provider cannot produce a report.
+        self.status = AgentStatus.TIMEOUT
+        self.progress.status = AgentStatus.TIMEOUT
+        self.error = "Analysis timed out; forced finalization did not produce a complete report"
 
     def llm_request(self):
         client: OpenAI = self.ctx.llm_client
@@ -506,6 +604,18 @@ class SubAgent:
             else:
                 params["extra_body"] = {"thinking": {"type": "disabled"}}
 
+        deadline = self._finalization_deadline if self._finalizing else self._analysis_deadline
+        if self._finalizing:
+            params.pop("tools", None)
+            params["tool_choice"] = "none"
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            params["timeout"] = min(params["timeout"], remaining)
+            # SDK retries would otherwise outlive the analysis/report deadline.
+            client = client.with_options(max_retries=0)
+
         self.ctx.total_llm_requests += 1
         self.stats["total_llm_requests"] += 1
 
@@ -516,19 +626,28 @@ class SubAgent:
 
         sys_log.debug(f"SubAgent {self.agent_id} step: {msg_count} messages, model={self.model}, tools={len(self.ctx.tools)}")
         response = None
-        total_attempts = 1 + self._api_retries
+        total_attempts = 1 if self._finalizing else 1 + self._api_retries
+        attempts_made = 0
         self._last_api_error = None
         for attempt in range(1, total_attempts + 1):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                params["timeout"] = min(params["timeout"], remaining)
             try:
+                attempts_made += 1
                 response = client.chat.completions.create(**params)
                 break
             except Exception as e:
                 self._last_api_error = str(e)
                 sys_log.warning(f"SubAgent {self.agent_id} API call failed (attempt {attempt}/{total_attempts}): {e}")
                 if attempt < total_attempts:
+                    if deadline is not None and time.monotonic() + 1 >= deadline:
+                        break
                     time.sleep(1)
         if response is None:
-            sys_log.error(f"SubAgent {self.agent_id} API call failed after {total_attempts} attempts, "
+            sys_log.error(f"SubAgent {self.agent_id} API call failed after {attempts_made} attempts, "
                           f"model={self.model}, msgs={msg_count}, last_error={self._last_api_error}")
             return None
         assert isinstance(response, ChatCompletion)
@@ -583,6 +702,18 @@ class SubAgent:
         user_addons: list[dict[str, Any]] = []
         for tool_call in tool_calls:
             func_name = tool_call["function"]["name"]
+            if self._finalizing or self._analysis_time_exhausted():
+                self.finalization["rejected_tool_calls"] += 1
+                self.ctx.messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call["id"],
+                    "content": json.dumps({
+                        "status": FAIL_LABEL,
+                        "info": "Analysis time exhausted. All tool actions are rejected; submit the final report only.",
+                    }),
+                })
+                sys_log.warning("SubAgent %s: rejected %s after analysis timeout", self.agent_id, func_name)
+                continue
             try:
                 arguments = json.loads(tool_call["function"]["arguments"])
             except (json.JSONDecodeError, KeyError):
@@ -711,6 +842,7 @@ class SubAgent:
                     "error": self.error,
                     "timeout_s": self.timeout_s,
                     "max_steps": self.max_steps,
+                    "finalization": self.finalization,
                     "stats": self.stats,
                 }, f, indent=2, ensure_ascii=False)
 

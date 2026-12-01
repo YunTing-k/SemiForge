@@ -349,6 +349,7 @@ class TestAgentE(unittest.TestCase):
         op_log = OperationLog(self.tmpdir)
         op_log.initialize(1, "")
         _spawn_agent_e(self.ctx, 1, stages, op_log, self.tmpdir, "", failed=False)
+        self.assertTrue(mock_sa_class.call_args.kwargs["finalize_on_timeout"])
         # Verify FINAL_INTERPRETATION.md was written
         fi_path = os.path.join(self.tmpdir, "FINAL_INTERPRETATION.md")
         self.assertTrue(Path(fi_path).exists())

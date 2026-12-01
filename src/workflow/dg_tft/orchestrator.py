@@ -2151,6 +2151,7 @@ def _spawn_agent_e_inner(
         agent_id=agent_id,
         subject="DG-TFT final interpretation",
         console=None,
+        finalize_on_timeout=True,
     )
     ctx.agent_list[agent_id] = agent.progress
     agent.build_tools()
