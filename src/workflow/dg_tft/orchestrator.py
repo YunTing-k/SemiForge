@@ -23,6 +23,7 @@ import shutil
 import logging
 import os
 import re
+import tempfile
 import time
 from datetime import datetime
 from enum import Enum
@@ -428,7 +429,8 @@ def _run_workflow_impl(
                 retry_key = f"{sd.name}_retries"
                 current = retry_counts.get(retry_key, 0)
                 max_r = prep_max_retries
-                if current < max_r:
+                prep_budget_available = retry_counts.get("data-prep_retries", 0) < max_r
+                if current < max_r and (sd.name != StageName.VERIFIER or prep_budget_available):
                     if sd.name == StageName.VERIFIER:
                         _console(ctx, f"  [{WF_STATUS_WARN}]Verifier failed → back to Preparer (attempt {current}/{max_r})[/{WF_STATUS_WARN}]")
                         prep_idx = _find_stage_pointer(stages, StageName.DATA_PREP)
@@ -452,9 +454,9 @@ def _run_workflow_impl(
                             pointer = prep_idx
                             _revert_tasks(board, ctx.agent_id, task_map, stages, pointer)
                             _invalidate_for_fallback(ctx, run_id, StageName.DATA_PREP, op_log, fallback_ctx)
-                            verifier_n = retry_counts.get("verifier_retries", 1)
-                            retry_counts["data-prep_retries"] = verifier_n
-                            retry_counts["verifier_retries"] = verifier_n
+                            # Each stage owns its attempt counter. A preparer
+                            # may already have retried before the first verifier;
+                            # resetting it would reuse an earlier output directory.
                         run = wm.get_run(run_id)
                         continue
                     else:
@@ -472,13 +474,15 @@ def _run_workflow_impl(
                     _spawn_agent_e(ctx, run_id, stages, op_log, output_dir, preferences, failed=True, failed_stage=sd.name, config_path=config_path)
                     return False, f"Failed at {sd.name}: preparer exhausted"
                 else:
-                    wm.mark_failed(run_id, f"Required stage {sd.name} exhausted after {max_r} attempts")
+                    exhausted = (f"Preparation retry budget exhausted after {retry_counts.get('data-prep_retries', 0)} attempts"
+                                 if not prep_budget_available else f"Verifier exhausted after {current} attempts")
+                    wm.mark_failed(run_id, exhausted)
                     op_log.set_final_status("failed")
                     _finalize_run(ctx, run_id, output_dir, t_start, stages,
-                                  failed=True, failed_stage=sd.name, failed_error=f"Verifier exhausted",
+                                  failed=True, failed_stage=sd.name, failed_error=exhausted,
                                   board=board, task_map=task_map)
                     _spawn_agent_e(ctx, run_id, stages, op_log, output_dir, preferences, failed=True, failed_stage=sd.name, config_path=config_path)
-                    return False, f"Failed at {sd.name}: verifier exhausted"
+                    return False, f"Failed at {sd.name}: {exhausted}"
             else:
                 _resolve_task(board, ctx.agent_id, task_map.get(sd.name), completed=True)
                 # Record agent stage result in workflow_runs for unified reporting
@@ -908,8 +912,16 @@ def _run_agent_stage(
     retry_counts[retry_key] = current_retry
 
     attempt_n = current_retry
-    attempt_dir = os.path.join(output_dir, PREP_SUBDIR_NAME, f"attempt_{attempt_n}")
-    os.makedirs(attempt_dir, exist_ok=True)
+    prep_root = os.path.join(output_dir, PREP_SUBDIR_NAME)
+    os.makedirs(prep_root, exist_ok=True)
+    if stage_name == StageName.VERIFIER:
+        # Verification is a snapshot of ONE prepared dataset, never an overlay
+        # onto an old preparer attempt. A fresh directory also isolates rechecks
+        # after interruption while preserving the earlier evidence untouched.
+        attempt_dir = tempfile.mkdtemp(prefix=f"verifier_{attempt_n}_", dir=prep_root)
+    else:
+        attempt_dir = os.path.join(prep_root, f"attempt_{attempt_n}")
+        os.makedirs(attempt_dir, exist_ok=True)
 
     trigger = AttemptTrigger.INITIAL if attempt_n == 1 else AttemptTrigger.VERIFIER_FAIL
     if fallback_ctx:
@@ -958,14 +970,18 @@ def _run_agent_stage(
 
         # Build Verifier prompt context: Preparer handoff + Agent A fallback reason (if any)
         prep_handoff = None
+        source_outputs = {}
         prep_attempts = op_log.get_stage_attempts("data-prep")
         if prep_attempts:
             prep_handoff = prep_attempts[-1].get("handoff")
             previous_prep = prep_attempts[-1]
+            if not previous_prep.get("ok"):
+                raise RuntimeError("Cannot verify an unsuccessful preparation attempt")
             previous_dir = previous_prep.get("outputs", {}).get("dataset_dir") or os.path.join(
                 output_dir, PREP_SUBDIR_NAME, f"attempt_{previous_prep['n']}")
-            if Path(previous_dir).exists() and Path(previous_dir).resolve() != Path(attempt_dir).resolve():
-                copy_dataset_to_data_prep(previous_dir, attempt_dir)
+            copy_dataset_to_data_prep(previous_dir, attempt_dir)
+            source_outputs = {"source_preparation_attempt": str(previous_prep["n"]),
+                              "source_dataset_dir": previous_dir}
 
         if fallback_ctx:
             feedback_args = _feedback_payload(fallback_ctx)
@@ -990,7 +1006,7 @@ def _run_agent_stage(
         op_log.append_attempt("verifier", StageAttemptLog(
             n=attempt_n, trigger=trigger,
             agent_decision=feedback,
-            outputs={"dataset_dir": attempt_dir},
+            outputs={"dataset_dir": attempt_dir, **source_outputs},
             ok=verify_ok,
             error="; ".join(issues) if issues else "",
             duration_s=time.monotonic() - t_stage_start,
@@ -1016,23 +1032,25 @@ def _run_agent_stage(
 def _build_handoff_history(op_log: OperationLog | None) -> str:
     """Build handoff history text from prior data-prep and verifier attempts.
 
-    Cross-references data-prep attempts with matching verifier feedback
-    by attempt number so the Preparer sees what the Verifier found on retry.
+    Match verifier feedback to its source preparation, since the stages can
+    retry independently. Legacy records without a source link use their number.
     """
     if op_log is None:
         return ""
     import json as _json
     prep_attempts = op_log.get_stage_attempts("data-prep")
     verifier_attempts = op_log.get_stage_attempts("verifier")
-    verifier_by_n = {va.get("n"): va for va in verifier_attempts}
+    verifier_by_n: dict[int, list[dict[str, Any]]] = {}
+    for va in verifier_attempts:
+        source_n = int(va.get("outputs", {}).get("source_preparation_attempt", va.get("n", 0)))
+        verifier_by_n.setdefault(source_n, []).append(va)
     lines: list[str] = []
     for ad in prep_attempts:
         n = ad.get("n", 0)
         h = ad.get("handoff")
         if h:
             lines.append(f"Attempt {n} preparer handoff: {_json.dumps(h, ensure_ascii=False)}")
-        va = verifier_by_n.get(n)
-        if va:
+        for va in verifier_by_n.get(n, []):
             fb = va.get("agent_decision")
             if fb:
                 lines.append(f"Attempt {n} verifier feedback: {_json.dumps(fb, ensure_ascii=False)}")

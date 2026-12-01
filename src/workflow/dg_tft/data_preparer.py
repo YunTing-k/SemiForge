@@ -972,8 +972,14 @@ def copy_dataset_to_data_prep(
     dataset_dir: str,
     attempt_dir: str,
 ) -> None:
-    """Copy an existing standard dataset into a data-prep attempt directory."""
+    """Copy a standard dataset into an empty attempt directory.
+
+    Overlaying different file layouts silently duplicates measurements, so
+    callers must allocate a fresh destination rather than merge old attempts.
+    """
     import shutil
+    if Path(attempt_dir).exists() and any(Path(attempt_dir).iterdir()):
+        raise ValueError(f"Dataset copy destination must be empty: {attempt_dir}")
     os.makedirs(attempt_dir, exist_ok=True)
     for item in Path(dataset_dir).iterdir():
         src = str(item)

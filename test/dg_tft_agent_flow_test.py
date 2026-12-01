@@ -786,6 +786,7 @@ class TestRunAgentStage(unittest.TestCase):
         op_log = OperationLog(self.output_dir)
         op_log.initialize(rid, "")
         # Simulate Preparer already done
+        Path(self.output_dir, "data_prep", "attempt_1").mkdir(parents=True)
         op_log.append_attempt("data-prep", StageAttemptLog(
             n=1, trigger=AttemptTrigger.INITIAL,
             handoff={"observations": ["processed"], "actions": ["merged sheets"]},
